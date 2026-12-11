@@ -2,15 +2,15 @@ name: Cleanup Release & Tag (Dev)
 
 on:
   workflow_dispatch:
-    inputs:
-      keyword:
-        description: "keyword to delete"
-        required: true
-        default: "6.6.60"
 
-run-name: Delete - ${{ inputs.keyword }}
+run-name: Keep latest 3 releases per branch, kernel series and target
 
-permissions: write-all
+permissions:
+  contents: write
+
+concurrency:
+  group: cleanup-release-tag-dev
+  cancel-in-progress: false
 
 jobs:
   runner-image:
@@ -24,7 +24,7 @@ jobs:
         uses: Grinch27/github-actions/.github/actions/resolve-runner-image@main
 
   delete:
-    name: ${{ inputs.keyword }}
+    name: Keep latest 3 versions
     needs: runner-image
     runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
     steps:
@@ -32,29 +32,74 @@ jobs:
         run: |
           sudo apt-get -y update && sudo apt-get -y install gh
 
-      - name: Auth with GitHub CLI
+      - name: Cleanup releases and corresponding tags
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          echo "${{ secrets.GITHUB_TOKEN }}" | gh auth login --with-token
+          python3 -u - <<'PY'
+          # Scope: matching releases and their tags only; preserve tag-only refs.
+          # Risk: deletion is irreversible; API failures stop the cleanup.
+          # Verify numeric ordering, group isolation and pagination.
+          import collections
+          import json
+          import os
+          import re
+          import subprocess
+          import urllib.parse
 
-      - name: Delete releases and tags with keyword
-        run: |
-          KEYWORD="${{ inputs.keyword }}"
-          REPO="${GITHUB_REPOSITORY}"
-      
-          # 通过 API 获取所有 releases 再过滤，避免命令行解析错误
-          echo "Processing releases..."
-          gh api repos/$REPO/releases --paginate | jq -r --arg kw "$KEYWORD" '.[] | select(.tag_name | contains($kw)) | .id' | while read -r id; do
-            if [ -n "$id" ]; then
-              echo "Deleting release ID: $id"
-              gh api --method DELETE "repos/$REPO/releases/$id" || true
-            fi
-          done
-      
-          # 删除匹配的 tags
-          echo "Processing tags..."
-          gh api repos/$REPO/git/refs/tags | jq -r --arg kw "$KEYWORD" '.[] | select(.ref | contains($kw)) | .ref' | while read -r ref; do
-            if [ -n "$ref" ]; then
-              echo "Deleting tag: $ref"
-              gh api --method DELETE "repos/$REPO/git/$ref" || true
-            fi
-          done
+          repo = os.environ["GITHUB_REPOSITORY"]
+          keep = 3
+          pattern = re.compile(
+              r"(main|openwrt-[0-9]+\.[0-9]+)\+"
+              r"([0-9]+\.[0-9]+)\.([0-9]+)\+(.+)"
+          )
+
+          def list_all(resource):
+              result = subprocess.run(
+                  ["gh", "api", "--paginate", "--slurp",
+                   f"repos/{repo}/{resource}?per_page=100"],
+                  check=True, capture_output=True, text=True,
+              )
+              return [item for page in json.loads(result.stdout) for item in page]
+
+          def delete(endpoint):
+              subprocess.run(
+                  ["gh", "api", "--method", "DELETE", endpoint], check=True,
+              )
+
+          groups = collections.defaultdict(list)
+          for release in list_all("releases"):
+              tag = release["tag_name"]
+              match = pattern.fullmatch(tag)
+              if match is None:
+                  print(f"SKIP {tag}")
+                  continue
+              branch, series, patch, target = match.groups()
+              groups[branch, series, target].append((int(patch), tag, release["id"]))
+
+          stale = collections.defaultdict(list)
+          for group, releases in sorted(groups.items()):
+              print(f"Group: {' / '.join(group)}")
+              versions = sorted({patch for patch, _, _ in releases}, reverse=True)
+              retained = set(versions[:keep])
+              for patch, tag, release_id in sorted(releases, reverse=True):
+                  if patch in retained:
+                      print(f"  KEEP   {tag}")
+                  else:
+                      print(f"  DELETE {tag}")
+                      stale[tag].append(release_id)
+
+          if stale:
+              tags = {tag["name"] for tag in list_all("tags")}
+              for tag, release_ids in stale.items():
+                  for release_id in release_ids:
+                      print(f"Deleting release {release_id}: {tag}")
+                      delete(f"repos/{repo}/releases/{release_id}")
+                  if tag in tags:
+                      print(f"Deleting tag: {tag}")
+                      encoded = urllib.parse.quote(tag, safe="/")
+                      delete(f"repos/{repo}/git/refs/tags/{encoded}")
+                  else:
+                      print(f"Tag already absent: {tag}")
+          print(f"Cleanup complete: {len(stale)} obsolete release tags processed.")
+          PY
