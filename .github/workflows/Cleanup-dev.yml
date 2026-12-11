@@ -1,6 +1,11 @@
 name: Cleanup Release & Tag (Dev)
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/Cleanup-dev.yml'
   workflow_dispatch:
 
 run-name: Keep latest 3 releases per source repository, branch prefix, kernel series and target
@@ -50,6 +55,7 @@ jobs:
 
           repo = os.environ["GITHUB_REPOSITORY"]
           keep = 3
+          apply_cleanup = os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch"
           # Parse the complete prefix without a branch-name whitelist.
           pattern = re.compile(
               r"([^\s+]+(?:\+[^\s+]+)*)\+"
@@ -123,13 +129,18 @@ jobs:
                       print(f"  KEEP   {tag}")
                       protected_tags.add(tag)
                   else:
-                      print(f"  DELETE {tag}")
+                      print(f"  {'DELETE' if apply_cleanup else 'CANDIDATE'} {tag}")
                       stale[tag].append(release_id)
 
           # Never delete a tag shared with any retained or skipped release.
           for tag in protected_tags.intersection(stale):
               print(f"SKIP {tag}: shared with a protected release")
               del stale[tag]
+
+          if not apply_cleanup:
+              print(f"Preview complete: {sum(map(len, stale.values()))} obsolete releases, "
+                    f"{len(stale)} corresponding tag candidates; nothing deleted.")
+              raise SystemExit(0)
 
           if stale:
               tags = {tag["name"] for tag in list_all("tags")}
