@@ -3,7 +3,7 @@ name: Cleanup Release & Tag (Dev)
 on:
   workflow_dispatch:
 
-run-name: Keep latest 3 releases per branch, kernel series and target
+run-name: Keep latest 3 releases per source repository, branch prefix, kernel series and target
 
 permissions:
   contents: write
@@ -39,7 +39,8 @@ jobs:
           python3 -u - <<'PY'
           # Scope: matching releases and their tags only; preserve tag-only refs.
           # Risk: deletion is irreversible; API failures stop the cleanup.
-          # Verify numeric ordering, group isolation and pagination.
+          # Verify numeric ordering, source/prefix isolation and pagination.
+          # Unknown source metadata or malformed tags remain protected.
           import collections
           import json
           import os
@@ -49,11 +50,36 @@ jobs:
 
           repo = os.environ["GITHUB_REPOSITORY"]
           keep = 3
+          # Parse the complete prefix without a branch-name whitelist.
           pattern = re.compile(
-              r"((?:immortalwrt\+)?(?:main|master|openwrt-[0-9]+\.[0-9]+)"
-              r"|immortalwrt(?:-[0-9]+\.[0-9]+)?)\+"
-              r"([0-9]+\.[0-9]+)\.([0-9]+)\+(.+)"
+              r"([^\s+]+(?:\+[^\s+]+)*)\+"
+              r"([0-9]+\.[0-9]+)\.([0-9]+)\+([^\s+]+)"
           )
+
+          def source_repository(body):
+              matches = re.findall(
+                  r"^### Repository\r?\n- \[x\] ([^\r\n]+)\r?$",
+                  body or "", re.MULTILINE,
+              )
+              if len(matches) != 1:
+                  return None
+              url = matches[0].strip()
+              if re.fullmatch(
+                  r"(?:https|git)://git\.openwrt\.org/openwrt/openwrt(?:\.git)?/?",
+                  url,
+              ):
+                  return "github.com/openwrt/openwrt"
+              match = re.fullmatch(
+                  r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/?",
+                  url,
+              )
+              if match is None:
+                  return None
+              owner, name = match.groups()
+              name = name.removesuffix(".git")
+              if owner in {".", ".."} or name in {"", ".", ".."}:
+                  return None
+              return f"github.com/{owner}/{name}".lower()
 
           def list_all(resource):
               result = subprocess.run(
@@ -69,14 +95,23 @@ jobs:
               )
 
           groups = collections.defaultdict(list)
+          protected_tags = set()
           for release in list_all("releases"):
               tag = release["tag_name"]
               match = pattern.fullmatch(tag)
-              if match is None:
-                  print(f"SKIP {tag}")
+              source = source_repository(release.get("body"))
+              if match is None or source is None:
+                  print(f"SKIP {tag}: unrecognized tag or source repository")
+                  protected_tags.add(tag)
+                  continue
+              if release.get("draft") or release.get("immutable"):
+                  print(f"SKIP {tag}: draft or immutable release")
+                  protected_tags.add(tag)
                   continue
               branch, series, patch, target = match.groups()
-              groups[branch, series, target].append((int(patch), tag, release["id"]))
+              groups[source, branch, series, target].append(
+                  (int(patch), tag, release["id"]),
+              )
 
           stale = collections.defaultdict(list)
           for group, releases in sorted(groups.items()):
@@ -86,9 +121,15 @@ jobs:
               for patch, tag, release_id in sorted(releases, reverse=True):
                   if patch in retained:
                       print(f"  KEEP   {tag}")
+                      protected_tags.add(tag)
                   else:
                       print(f"  DELETE {tag}")
                       stale[tag].append(release_id)
+
+          # Never delete a tag shared with any retained or skipped release.
+          for tag in protected_tags.intersection(stale):
+              print(f"SKIP {tag}: shared with a protected release")
+              del stale[tag]
 
           if stale:
               tags = {tag["name"] for tag in list_all("tags")}
