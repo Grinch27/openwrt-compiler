@@ -90,7 +90,7 @@ jobs:
           def list_all(resource):
               result = subprocess.run(
                   ["gh", "api", "--paginate", "--slurp",
-                   f"repos/{repo}/{resource}?per_page=100"],
+                   f"repos/{repo}/{resource}?per_page=30"],
                   check=True, stdout=subprocess.PIPE, text=True,
               )
               return [item for page in json.loads(result.stdout) for item in page]
